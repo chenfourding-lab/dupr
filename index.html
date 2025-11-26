@@ -1,0 +1,1139 @@
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+// 引入 deleteDoc 以新增刪除功能
+import { getFirestore, doc, setDoc, collection, query, onSnapshot, updateDoc, deleteDoc } from 'firebase/firestore'; 
+
+// --- 全域變數和 Firebase 設定 ---
+
+// 從 Canvas 環境取得 Firebase 設定
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+// 從 Canvas 環境取得 App ID
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'pickleball-dupr-score-app';
+// 從 Canvas 環境取得初始認證 Token
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+let app;
+let db;
+let auth;
+
+try {
+    app = initializeApp(firebaseConfig);
+    db = getFirestore(app);
+    auth = getAuth(app);
+} catch (e) {
+    console.error("Firebase initialization error:", e);
+}
+
+// 實作指數退避的 fetch 函式 (用於 LLM API 呼叫，雖然這裡主要用 Firestore，但保留通用結構)
+async function fetchWithBackoff(url, options, maxRetries = 5) {
+    for (let i = 0; i < maxRetries; i++) {
+        try {
+            const response = await fetch(url, options);
+            if (!response.ok) {
+                // If response is not 2xx, throw an error to trigger retry logic for server errors
+                throw new Error(`HTTP error! status: ${response.status}`);
+            }
+            return response;
+        } catch (error) {
+            // Only retry for network/server errors
+            if (i < maxRetries - 1) {
+                const delay = Math.pow(2, i) * 1000 + Math.random() * 1000;
+                await new Promise(resolve => setTimeout(resolve, delay));
+            } else {
+                console.error("Fetch failed after multiple retries:", error);
+                throw error;
+            }
+        }
+    }
+}
+
+
+// --- 輔助函式：Firestore 路徑 (已更新為公開共享路徑) ---
+
+// 公開玩家資料路徑：/artifacts/{appId}/public/data/players
+const getPlayerDocRef = (playerId) => doc(db, 'artifacts', appId, 'public/data/players', playerId);
+const getPlayersCollectionRef = () => collection(db, 'artifacts', appId, 'public/data/players');
+
+// 公開比賽資料路徑：/artifacts/{appId}/public/data/matches
+const getMatchesCollectionRef = () => collection(db, 'artifacts', appId, 'public/data/matches');
+
+
+// --- 評級算法 (簡化 DUPR/Elo) ---
+
+const INITIAL_RATING = 1500;
+const K_BASE = 32; // 基本 K 因子，影響評分變化的幅度
+
+/**
+ * 根據比賽結果計算 DUPR 評分變化
+ * @param {object[]} teamA - 包含 rating 的 Team A 玩家陣列
+ * @param {object[]} teamB - 包含 rating 的 Team B 玩家陣列
+ * @param {number} scoreA - Team A 最終得分
+ * @param {number} scoreB - Team B 最終得分
+ * @returns {object} 包含每個玩家 ID 和其評分變化的物件
+ */
+const calculateRatingChanges = (teamA, teamB, scoreA, scoreB) => {
+    // 1. 計算隊伍平均評分 (Team Rating)
+    const ratingA = (teamA[0].rating + teamA[1].rating) / 2;
+    const ratingB = (teamB[0].rating + teamB[1].rating) / 2;
+
+    // 2. 計算預期勝率 (Expected Score) - 使用 Elo 公式
+    const exponent = (ratingB - ratingA) / 400;
+    const expectedScoreA = 1 / (1 + Math.pow(10, exponent));
+    const expectedScoreB = 1 - expectedScoreA;
+
+    // 3. 確定實際勝負 (Actual Score)
+    const actualScoreA = scoreA > scoreB ? 1 : 0;
+    const actualScoreB = scoreB > scoreA ? 1 : 0;
+
+    // 4. 計算勝利分差 (Margin of Victory, MOV) 乘數
+    const scoreDiff = Math.abs(scoreA - scoreB);
+    
+    // 使用 tanh 函式限制 MOV 獎勵，避免分數差距過大導致評分劇烈變動
+    const movBonus = 10 * Math.tanh(scoreDiff / 3);
+    const kAdjusted = K_BASE + movBonus;
+
+    // 5. 計算評分變化 (Rating Change)
+    // 變化量對隊伍 A: ΔR_A = K_adj * (S_A - E_A)
+    const deltaRA = kAdjusted * (actualScoreA - expectedScoreA);
+    const deltaRB = kAdjusted * (actualScoreB - expectedScoreB);
+
+    // 6. 應用變化到個人 (隊伍成員平均分攤隊伍變化量)
+    const changes = {};
+    changes[teamA[0].id] = deltaRA;
+    changes[teamA[1].id] = deltaRA;
+    changes[teamB[0].id] = deltaRB;
+    changes[teamB[1].id] = deltaRB;
+
+    return changes;
+};
+
+// --- 主要 React 元件 ---
+
+const WINNING_SCORE = 11;
+const WINNING_MARGIN = 2;
+
+const App = () => {
+    const [userId, setUserId] = useState(null);
+    const [isAuthReady, setIsAuthReady] = useState(false);
+    const [isAuthSuccess, setIsAuthSuccess] = useState(false); 
+    const [players, setPlayers] = useState([]); 
+    const [matches, setMatches] = useState([]);
+    const [activeTab, setActiveTab] = useState('score'); // 'score', 'players', 'history'
+    const [loading, setLoading] = useState(false);
+    const [error, setError] = useState(null);
+    const [message, setMessage] = useState('');
+
+    // --- 比賽狀態 ---
+    const [teamAPlayers, setTeamAPlayers] = useState([null, null]);
+    const [teamBPlayers, setTeamBPlayers] = useState([null, null]);
+    const [scoreA, setScoreA] = useState(0);
+    const [scoreB, setScoreB] = useState(0);
+    
+    // --- 積分歷史記錄 Modal 狀態 (新) ---
+    const [selectedPlayerForHistory, setSelectedPlayerForHistory] = useState(null);
+    const [isHistoryModalOpen, setIsHistoryModalOpen] = useState(false);
+
+    // --- 輔助函式 ---
+
+    const showMessage = (msg) => {
+        setMessage(msg);
+        setTimeout(() => setMessage(''), 3000);
+    };
+
+    // 檢查比賽是否結束 (先到 11, 贏 2 分)
+    const getWinner = useCallback(() => {
+        if (scoreA >= WINNING_SCORE && scoreA >= scoreB + WINNING_MARGIN) {
+            return 'A';
+        }
+        if (scoreB >= WINNING_SCORE && scoreB >= scoreA + WINNING_MARGIN) {
+            return 'B';
+        }
+        return null;
+    }, [scoreA, scoreB]);
+
+    const winner = getWinner();
+
+    // 檢查選中的玩家是否有重複
+    const hasDuplicatePlayers = useMemo(() => {
+        const selectedIds = [
+            teamAPlayers[0]?.id, teamAPlayers[1]?.id,
+            teamBPlayers[0]?.id, teamBPlayers[1]?.id
+        ].filter(id => id !== null);
+
+        return new Set(selectedIds).size !== selectedIds.length;
+    }, [teamAPlayers, teamBPlayers]);
+
+    // 檢查是否選滿 4 位玩家
+    const isMatchReady = useMemo(() => {
+        return teamAPlayers.every(p => p !== null) &&
+               teamBPlayers.every(p => p !== null) &&
+               !hasDuplicatePlayers;
+    }, [teamAPlayers, teamBPlayers, hasDuplicatePlayers]);
+
+
+    // --- Firebase 認證和初始化 ---
+
+    useEffect(() => {
+        if (!auth || !db) return;
+
+        // 嘗試登入的異步函式
+        const performAuth = async () => {
+             // 1. 設置認證狀態監聽
+            const unsubscribe = onAuthStateChanged(auth, async (user) => {
+                if (user) {
+                    setUserId(user.uid);
+                    setIsAuthSuccess(true); // 登入成功
+                } else {
+                    // 如果沒有登入，嘗試使用自訂 Token 或匿名登入
+                    try {
+                        if (initialAuthToken) {
+                            const credential = await signInWithCustomToken(auth, initialAuthToken);
+                            setUserId(credential.user.uid);
+                        } else {
+                            const credential = await signInAnonymously(auth);
+                            setUserId(credential.user.uid);
+                        }
+                        setIsAuthSuccess(true); // 登入成功
+                    } catch (e) {
+                        console.error("Firebase Auth Error:", e);
+                        setError("Firebase 認證失敗，請檢查應用程式連結是否正確。您可能無法讀取或寫入資料。");
+                        setIsAuthSuccess(false); // 登入失敗
+                    }
+                }
+                setIsAuthReady(true);
+            });
+            return unsubscribe;
+        };
+        
+        // 執行認證流程
+        const unsubscribePromise = performAuth();
+
+        return () => {
+             // 清理 onAuthStateChanged 監聽器
+             unsubscribePromise.then(unsubscribe => unsubscribe && unsubscribe());
+        };
+    }, []); // 僅執行一次
+
+    // --- 載入資料 (Player & Match) ---
+
+    // 載入玩家列表 (從公開路徑)
+    useEffect(() => {
+        // 必須等待 Auth 完成且登入成功才能進行 Firestore 查詢
+        if (!isAuthReady || !isAuthSuccess) return; 
+
+        const playersColRef = getPlayersCollectionRef(); // 使用公開集合路徑
+        const q = query(playersColRef);
+
+        const unsubscribe = onSnapshot(q, (snapshot) => {
+            const playerList = [];
+            snapshot.forEach(doc => {
+                const data = doc.data();
+                playerList.push({ 
+                    id: doc.id, 
+                    // 確保 rating 存在，若沒有則設為初始值 1500
+                    rating: data.rating || INITIAL_RATING,
+                    ...data 
+                });
+            });
+            setPlayers(playerList);
+            setError(null);
+        }, (e) => {
+            console.error("Error loading players:", e);
+            setError("載入玩家資料失敗，請檢查您的 Firestore 安全規則。"); // 增加安全規則檢查的提示
+        });
+
+        return () => unsubscribe();
+    }, [isAuthReady, isAuthSuccess]); // 依賴認證狀態和登入成功狀態
+
+
+    // 載入比賽歷史 (從公開路徑，載入所有記錄)
+    useEffect(() => {
+        // 必須等待 Auth 完成且登入成功才能進行 Firestore 查詢
+        if (!isAuthReady || !isAuthSuccess) return;
+
+        const matchesColRef = getMatchesCollectionRef();
+        
+        // 載入所有比賽記錄，不再篩選 reportedByUserId
+        const q = query(matchesColRef); 
+
+        const unsubscribe = onSnapshot(q, (snapshot) => {
+            const matchHistory = [];
+            snapshot.forEach(doc => {
+                const data = doc.data();
+                matchHistory.push({ id: doc.id, ...data });
+            });
+            // 依時間戳記排序 (最新在前)
+            matchHistory.sort((a, b) => {
+                // 確保 timestamp 轉換為毫秒，以防萬一
+                const aTime = a.timestamp?.toMillis ? a.timestamp.toMillis() : new Date(0).getTime();
+                const bTime = b.timestamp?.toMillis ? b.timestamp.toMillis() : new Date(0).getTime();
+                return bTime - aTime;
+            });
+            setMatches(matchHistory);
+            setError(null); 
+        }, (e) => {
+            console.error("Error loading matches:", e);
+            setError("載入比賽歷史失敗，請檢查您的 Firestore 安全規則。"); // 增加安全規則檢查的提示
+        });
+
+        return () => unsubscribe();
+    }, [isAuthReady, isAuthSuccess]); // 依賴認證狀態和登入成功狀態
+
+    // --- Modal 控制函式 (新) ---
+    const openHistoryModal = useCallback((player) => {
+        setSelectedPlayerForHistory(player);
+        setIsHistoryModalOpen(true);
+    }, []);
+
+    const closeHistoryModal = useCallback(() => {
+        setIsHistoryModalOpen(false);
+        setSelectedPlayerForHistory(null);
+    }, []);
+
+
+    // --- 事件處理器：玩家管理 ---
+
+    const handleAddPlayer = async (playerName) => {
+        // 必須檢查 userId 是否存在 (即登入成功)
+        if (!userId || loading || !isAuthSuccess) {
+            setError("無法執行操作：請確保您已成功登入 (匿名或使用自訂 Token)。");
+            return;
+        } 
+        setLoading(true);
+        setError(null);
+
+        const name = playerName.trim();
+        if (name === '') {
+            showMessage("玩家名稱不能為空。");
+            setLoading(false);
+            return;
+        }
+
+        const newPlayer = {
+            name,
+            wins: 0,
+            losses: 0,
+            rating: INITIAL_RATING, // 設定初始評分
+            createdAt: new Date(),
+            createdBy: userId, // 紀錄是誰建立的
+        };
+
+        try {
+            // 使用新的公開路徑
+            const newPlayerRef = doc(getPlayersCollectionRef()); 
+            await setDoc(newPlayerRef, newPlayer);
+            showMessage(`玩家 ${name} 已成功新增! 初始評分: ${INITIAL_RATING}`);
+        } catch (e) {
+            console.error("Error adding player:", e);
+            setError("新增玩家失敗。請檢查 Firestore 寫入權限。"); // 增加權限檢查提示
+        } finally {
+            setLoading(false);
+        }
+    };
+    
+    // [新] 刪除玩家的事件處理器
+    const handleDeletePlayer = async (playerId, playerName) => {
+        // 1. 檢查是否有權限
+        if (!userId || loading || !isAuthSuccess) {
+            setError("無法執行刪除操作：請確保您已成功登入。");
+            return;
+        } 
+        setLoading(true);
+        setError(null);
+        
+        // 2. 檢查該玩家是否參與了任何比賽
+        const hasMatches = matches.some(match => 
+            match.teamA.player1Id === playerId || 
+            match.teamA.player2Id === playerId || 
+            match.teamB.player1Id === playerId || 
+            match.teamB.player2Id === playerId
+        );
+
+        if (hasMatches) {
+            setError(`玩家 ${playerName} 參與了比賽紀錄，無法刪除。請先手動移除所有相關的比賽紀錄。`);
+            setLoading(false);
+            return;
+        }
+
+        // 3. 執行刪除
+        try {
+            await deleteDoc(getPlayerDocRef(playerId));
+            showMessage(`玩家 ${playerName} 已從資料庫中刪除。`);
+        } catch (e) {
+            console.error("Error deleting player:", e);
+            setError(`刪除玩家 ${playerName} 失敗。請檢查 Firestore 寫入權限。`);
+        } finally {
+            setLoading(false);
+        }
+    };
+
+
+    // --- 事件處理器：比賽計分 (未修改) ---
+
+    const handleScoreChange = (team, delta) => {
+        if (winner) return; // 比賽已結束
+
+        if (team === 'A') {
+            setScoreA(prev => Math.max(0, prev + delta));
+        } else if (team === 'B') {
+            setScoreB(prev => Math.max(0, prev + delta));
+        }
+    };
+
+    const handleResetMatch = () => {
+        setScoreA(0);
+        setScoreB(0);
+        setTeamAPlayers([null, null]);
+        setTeamBPlayers([null, null]);
+        showMessage("比分已重設，請重新選擇玩家。");
+    };
+
+    const handleReportMatch = async () => {
+        // 必須檢查 userId 是否存在 (即登入成功)
+        if (!isMatchReady || !winner || loading || !userId || !isAuthSuccess) {
+            setError("無法記錄比賽：請確保所有玩家已選定，比分已分出勝負，且您已成功登入。");
+            return;
+        }
+        setLoading(true);
+        setError(null);
+
+        const winningTeam = winner;
+        const finalScoreA = scoreA;
+        const finalScoreB = scoreB;
+
+        // 1. 取得玩家當前評分
+        const currentTeamA = teamAPlayers.map(p => players.find(player => player.id === p.id));
+        const currentTeamB = teamBPlayers.map(p => players.find(player => player.id === p.id));
+
+        // 檢查是否所有玩家都被找到
+        if (currentTeamA.some(p => !p) || currentTeamB.some(p => !p)) {
+             setError("無法找到所有選定玩家的最新數據。請重試。");
+             setLoading(false);
+             return;
+        }
+
+        // 2. 計算評分變化
+        const ratingChanges = calculateRatingChanges(
+            currentTeamA, 
+            currentTeamB, 
+            finalScoreA, 
+            finalScoreB
+        );
+
+        const matchData = {
+            teamA: {
+                player1Id: teamAPlayers[0].id, player1Name: teamAPlayers[0].name, player1PrevRating: currentTeamA[0].rating, player1NewRating: currentTeamA[0].rating + ratingChanges[teamAPlayers[0].id],
+                player2Id: teamAPlayers[1].id, player2Name: teamAPlayers[1].name, player2PrevRating: currentTeamA[1].rating, player2NewRating: currentTeamA[1].rating + ratingChanges[teamAPlayers[1].id],
+            },
+            teamB: {
+                player1Id: teamBPlayers[0].id, player1Name: teamBPlayers[0].name, player1PrevRating: currentTeamB[0].rating, player1NewRating: currentTeamB[0].rating + ratingChanges[teamBPlayers[0].id],
+                player2Id: teamBPlayers[1].id, player2Name: teamBPlayers[1].name, player2PrevRating: currentTeamB[1].rating, player2NewRating: currentTeamB[1].rating + ratingChanges[teamBPlayers[1].id],
+            },
+            scoreA: finalScoreA,
+            scoreB: finalScoreB,
+            winnerTeam: winningTeam,
+            timestamp: new Date(),
+            reportedByUserId: userId, // 儲存報告者的 UID
+            ratingChanges: ratingChanges, // 儲存評分變化量
+        };
+
+        try {
+            // 3. 儲存比賽記錄 (使用公開路徑)
+            const matchRef = doc(getMatchesCollectionRef());
+            await setDoc(matchRef, matchData);
+
+            // 4. 更新玩家 W/L 和 RATING 記錄 (使用公開路徑)
+            const playersToUpdate = [
+                { id: teamAPlayers[0].id, isWinner: winningTeam === 'A' },
+                { id: teamAPlayers[1].id, isWinner: winningTeam === 'A' },
+                { id: teamBPlayers[0].id, isWinner: winningTeam === 'B' },
+                { id: teamBPlayers[1].id, isWinner: winningTeam === 'B' },
+            ];
+
+            const updatePromises = playersToUpdate.map(async (p) => {
+                // 使用新的公開路徑
+                const playerRef = getPlayerDocRef(p.id); 
+                const playerDoc = players.find(player => player.id === p.id);
+                const newRating = playerDoc.rating + ratingChanges[p.id];
+
+                if (playerDoc) {
+                    await updateDoc(playerRef, {
+                        wins: p.isWinner ? playerDoc.wins + 1 : playerDoc.wins,
+                        losses: p.isWinner ? playerDoc.losses : playerDoc.losses + 1,
+                        rating: parseFloat(newRating.toFixed(2)), // 四捨五入到小數點後兩位
+                    });
+                }
+            });
+
+            await Promise.all(updatePromises);
+
+            showMessage("比賽結果已成功記錄! 玩家勝負場次和評分已更新。");
+            handleResetMatch();
+
+        } catch (e) {
+            console.error("Error reporting match:", e);
+            setError("記錄比賽結果和更新評分失敗。請檢查 Firestore 寫入權限。"); // 增加權限檢查提示
+        } finally {
+            setLoading(false);
+        }
+    };
+
+
+    // --- UI 元件：玩家管理 (已修改) ---
+    const PlayerManagement = () => {
+        const [newPlayerName, setNewPlayerName] = useState('');
+        // [新] 追蹤哪個玩家正在等待刪除確認
+        const [confirmDeleteId, setConfirmDeleteId] = useState(null); 
+
+        const handleSubmit = (e) => {
+            e.preventDefault();
+            handleAddPlayer(newPlayerName);
+            setNewPlayerName('');
+        };
+        
+        // 點擊刪除按鈕，先進入確認模式
+        const handleInitialDelete = (playerId) => {
+            setConfirmDeleteId(playerId);
+            showMessage("請再次點擊「確認刪除」來執行操作。");
+        };
+
+        const totalPlayers = players.length;
+        const totalWins = players.reduce((sum, p) => sum + p.wins, 0);
+        const totalLosses = players.reduce((sum, p) => sum + p.losses, 0);
+
+        return (
+            <div className="p-6 bg-white rounded-xl shadow-lg space-y-6">
+                <h2 className="text-2xl font-bold text-gray-800">玩家管理與統計</h2>
+
+                <div className="grid grid-cols-3 gap-4 text-center border-b pb-4">
+                    <div className="p-2 bg-blue-100 rounded-lg">
+                        <p className="text-3xl font-extrabold text-blue-700">{totalPlayers}</p>
+                        <p className="text-sm text-blue-600">總玩家數</p>
+                    </div>
+                    <div className="p-2 bg-green-100 rounded-lg">
+                        <p className="text-3xl font-extrabold text-green-700">{totalWins}</p>
+                        <p className="text-sm text-green-600">總勝利場</p>
+                    </div>
+                    <div className="p-2 bg-red-100 rounded-lg">
+                        <p className="text-3xl font-extrabold text-red-700">{totalLosses}</p>
+                        <p className="text-sm text-red-600">總失敗場</p>
+                    </div>
+                </div>
+
+                <form onSubmit={handleSubmit} className="flex space-x-3">
+                    <input
+                        type="text"
+                        value={newPlayerName}
+                        onChange={(e) => setNewPlayerName(e.target.value)}
+                        placeholder="輸入新玩家名稱"
+                        className="flex-grow p-3 border border-gray-300 rounded-lg focus:ring-sky-500 focus:border-sky-500 transition"
+                        disabled={loading || !isAuthSuccess}
+                    />
+                    <button
+                        type="submit"
+                        className="px-6 py-3 bg-sky-600 text-white font-semibold rounded-lg shadow-md hover:bg-sky-700 transition duration-150 disabled:opacity-50"
+                        disabled={loading || newPlayerName.trim() === '' || !isAuthSuccess}
+                    >
+                        {loading ? '新增中...' : '新增玩家'}
+                    </button>
+                </form>
+                {!isAuthSuccess && (
+                     <p className="text-center text-red-500 text-sm">⛔ 登入失敗，無法新增或刪除玩家。</p>
+                )}
+
+                <div className="space-y-3 max-h-96 overflow-y-auto pr-2">
+                    {/* 依照評分排序 (高到低) */}
+                    {players.sort((a, b) => b.rating - a.rating).map(player => (
+                        <div key={player.id} className="flex justify-between items-center p-4 bg-gray-50 rounded-lg shadow-sm hover:shadow-md transition duration-100">
+                            
+                            {/* 玩家資訊 */}
+                            <div className="flex-grow">
+                                {/* 點擊名稱開啟歷史記錄 Modal */}
+                                <span 
+                                    className="text-lg font-medium text-gray-800 cursor-pointer hover:underline hover:text-sky-600 transition"
+                                    onClick={() => openHistoryModal(player)} 
+                                    title="點擊查看積分變化過程"
+                                >
+                                    {player.name}
+                                </span>
+                                <div className="text-right">
+                                    <span className="text-2xl font-extrabold text-orange-600 block">
+                                        {player.rating.toFixed(2)}
+                                    </span>
+                                    <p className={`text-sm font-bold ${player.wins > player.losses ? 'text-green-600' : player.losses > player.wins ? 'text-red-600' : 'text-gray-500'}`}>
+                                        {player.wins} W - {player.losses} L
+                                    </p>
+                                </div>
+                            </div>
+                            
+                            {/* [新] 刪除按鈕/確認區 */}
+                            <div className="ml-4 w-32">
+                                {confirmDeleteId === player.id ? (
+                                    <button
+                                        onClick={() => handleDeletePlayer(player.id, player.name)}
+                                        className="w-full px-2 py-2 bg-red-600 text-white text-sm font-semibold rounded-lg shadow-md hover:bg-red-700 transition disabled:opacity-50"
+                                        disabled={loading || !isAuthSuccess}
+                                    >
+                                        確認刪除?
+                                    </button>
+                                ) : (
+                                    <button
+                                        onClick={() => handleInitialDelete(player.id)}
+                                        className="w-full px-2 py-2 bg-gray-400 text-white text-sm font-semibold rounded-lg shadow-md hover:bg-gray-500 transition disabled:opacity-50"
+                                        disabled={loading || !isAuthSuccess}
+                                    >
+                                        刪除
+                                    </button>
+                                )}
+                            </div>
+                        </div>
+                    ))}
+                    {players.length === 0 && <p className="text-center text-gray-500 p-4">請先新增玩家資料。</p>}
+                </div>
+            </div>
+        );
+    };
+
+
+    // --- UI 元件：比賽歷史 (未修改) ---
+
+    const MatchHistory = () => {
+
+        // 格式化評分變化量
+        const formatRatingChange = (change) => {
+            const rounded = change.toFixed(2);
+            if (change > 0) {
+                return <span className="text-green-600 ml-1">↑{rounded}</span>;
+            } else if (change < 0) {
+                return <span className="text-red-600 ml-1">↓{Math.abs(rounded)}</span>;
+            } else {
+                return <span className="text-gray-500 ml-1">±0.00</span>;
+            }
+        };
+
+        /**
+         * 渲染單一玩家的評分變化細節
+         * @param {string} name 玩家名稱
+         * @param {number} prevRating 比賽前評分
+         * @param {number} newRating 比賽後評分
+         * @param {boolean} isWinner 該隊伍是否獲勝
+         * @returns {JSX.Element}
+         */
+        const renderPlayerDetail = (name, prevRating, newRating, isWinner) => {
+            const change = newRating - prevRating;
+            const statusColor = isWinner ? 'text-green-800' : 'text-red-800'; 
+
+            return (
+                <div className="p-2 rounded-lg flex justify-between items-center transition duration-150">
+                    <span className="font-semibold text-gray-800">{name}</span>
+                    <div className="text-sm font-medium text-right space-x-2">
+                        <span className="text-gray-500">
+                            {prevRating.toFixed(2)}
+                        </span>
+                        <span className="font-bold text-lg text-orange-600">
+                            {newRating.toFixed(2)}
+                        </span>
+                        {formatRatingChange(change)}
+                    </div>
+                </div>
+            );
+        };
+
+        return (
+            <div className="p-6 bg-white rounded-xl shadow-lg space-y-6">
+                <h2 className="text-2xl font-bold text-gray-800">📊 比賽歷史紀錄</h2>
+                <p className="text-sm text-gray-500">此處顯示**所有**使用此應用程式報告的比賽紀錄 (共享資料)。</p>
+
+                <div className="space-y-6 max-h-[80vh] overflow-y-auto">
+                    {matches.length === 0 ? (
+                        <p className="text-center text-gray-500 p-8">沒有找到相關比賽紀錄。請先在「計分」頁面報告比賽結果。</p>
+                    ) : (
+                        matches.map(match => {
+                            const isAWinner = match.winnerTeam === 'A';
+                            const scoreA = match.scoreA;
+                            const scoreB = match.scoreB;
+                            // 檢查 timestamp 是否是 Firestore Timestamp 物件，然後轉換
+                            const matchDate = match.timestamp?.toDate ? match.timestamp.toDate().toLocaleDateString('zh-TW') : '未知日期';
+
+                            // 準備 A 隊和 B 隊的玩家數據
+                            const teamA = [
+                                { name: match.teamA.player1Name, prev: match.teamA.player1PrevRating, new: match.teamA.player1NewRating },
+                                { name: match.teamA.player2Name, prev: match.teamA.player2PrevRating, new: match.teamA.player2NewRating },
+                            ];
+                            const teamB = [
+                                { name: match.teamB.player1Name, prev: match.teamB.player1PrevRating, new: match.teamB.player1NewRating },
+                                { name: match.teamB.player2Name, prev: match.teamB.player2PrevRating, new: match.teamB.player2NewRating },
+                            ];
+                            
+                            return (
+                                <div key={match.id} className="p-4 rounded-xl shadow-xl border-t-8 border-sky-500 bg-white">
+                                    {/* 比賽總覽 */}
+                                    <div className="flex justify-between items-center mb-4 pb-2 border-b border-gray-200">
+                                        <span className="text-lg font-bold text-gray-800">
+                                            📅 {matchDate}
+                                        </span>
+                                        <span className="text-3xl font-black text-sky-700">
+                                            {scoreA} - {scoreB}
+                                        </span>
+                                    </div>
+
+                                    {/* A 隊詳細資訊 */}
+                                    <div className={`p-3 mb-3 rounded-lg ${isAWinner ? 'bg-green-50 border-2 border-green-300' : 'bg-gray-100 border-2 border-gray-200'}`}>
+                                        <h3 className={`text-xl font-extrabold mb-2 ${isAWinner ? 'text-green-700' : 'text-gray-700'}`}>
+                                            {isAWinner ? '🏆 A 隊 (獲勝)' : 'A 隊'}
+                                        </h3>
+                                        {teamA.map((p, index) => (
+                                            <div key={`A${index}`} className="border-b border-gray-200 last:border-b-0">
+                                                {renderPlayerDetail(p.name, p.prev, p.new, isAWinner)}
+                                            </div>
+                                        ))}
+                                    </div>
+
+                                    {/* B 隊詳細資訊 */}
+                                    <div className={`p-3 rounded-lg ${!isAWinner ? 'bg-green-50 border-2 border-green-300' : 'bg-gray-100 border-2 border-gray-200'}`}>
+                                        <h3 className={`text-xl font-extrabold mb-2 ${!isAWinner ? 'text-green-700' : 'text-gray-700'}`}>
+                                            {!isAWinner ? '🏆 B 隊 (獲勝)' : 'B 隊'}
+                                        </h3>
+                                        {teamB.map((p, index) => (
+                                            <div key={`B${index}`} className="border-b border-gray-200 last:border-b-0">
+                                                {renderPlayerDetail(p.name, p.prev, p.new, !isAWinner)}
+                                            </div>
+                                        ))}
+                                    </div>
+                                    
+                                    <p className="text-xs text-right text-gray-400 mt-2">記錄者 User ID: {match.reportedByUserId}</p>
+                                </div>
+                            );
+                        })
+                    )}
+                </div>
+            </div>
+        );
+    };
+
+    // --- UI 元件：計分界面 (未修改) ---
+
+    const ScoringInterface = () => {
+        const availablePlayers = players.filter(p => !teamAPlayers.some(tp => tp?.id === p.id) && !teamBPlayers.some(tp => tp?.id === p.id));
+        const playerOptions = players.map(p => ({ value: p.id, label: p.name, rating: p.rating }));
+
+        const handlePlayerSelect = (team, position, playerId) => {
+            const selectedPlayer = players.find(p => p.id === playerId);
+            const teamSetter = team === 'A' ? setTeamAPlayers : setTeamBPlayers;
+            
+            teamSetter(prev => {
+                const newPlayers = [...prev];
+                newPlayers[position] = selectedPlayer || null;
+                return newPlayers;
+            });
+            // Reset score if players are changed after a score has been set
+            if (scoreA > 0 || scoreB > 0) {
+                 setScoreA(0);
+                 setScoreB(0);
+            }
+        };
+
+        const renderPlayerSelect = (team, position, currentPlayer) => (
+            <select
+                className="w-full p-2 border border-gray-300 rounded-lg bg-white shadow-sm focus:ring-sky-500 focus:border-sky-500 transition"
+                value={currentPlayer?.id || ''}
+                onChange={(e) => handlePlayerSelect(team, position, e.target.value)}
+                disabled={winner !== null || players.length < 4 || !isAuthSuccess}
+            >
+                <option value="">選擇玩家...</option>
+                {playerOptions.map(option => (
+                    // 只有當前選中的玩家或未被其他三個位置選中的玩家才能被選中
+                    <option
+                        key={option.value}
+                        value={option.value}
+                        disabled={
+                            !availablePlayers.some(p => p.id === option.value) &&
+                            option.value !== currentPlayer?.id
+                        }
+                    >
+                        {option.label} ({option.rating.toFixed(0)})
+                    </option>
+                ))}
+            </select>
+        );
+
+        return (
+            <div className="p-6 bg-white rounded-xl shadow-lg space-y-8">
+                <h2 className="text-3xl font-extrabold text-center text-sky-700">匹克球雙打計分</h2>
+                <p className="text-center text-sm text-gray-500">首達 {WINNING_SCORE} 分且淨勝 {WINNING_MARGIN} 分即獲勝</p>
+
+                {/* 玩家選擇區 */}
+                <div className="grid grid-cols-2 gap-6 p-4 border border-gray-200 rounded-xl bg-gray-50">
+                    <div className="space-y-4">
+                        <h3 className="text-xl font-bold text-center text-gray-800">A 隊</h3>
+                        {renderPlayerSelect('A', 0, teamAPlayers[0])}
+                        {renderPlayerSelect('A', 1, teamAPlayers[1])}
+                    </div>
+                    <div className="space-y-4">
+                        <h3 className="text-xl font-bold text-center text-gray-800">B 隊</h3>
+                        {renderPlayerSelect('B', 0, teamBPlayers[0])}
+                        {renderPlayerSelect('B', 1, teamBPlayers[1])}
+                    </div>
+                </div>
+
+                {hasDuplicatePlayers && (
+                    <div className="text-center text-red-600 font-semibold p-2 bg-red-100 rounded-lg">
+                        ⚠️ 玩家選擇重複，請重新選擇！
+                    </div>
+                )}
+                
+                {players.length < 4 ? (
+                    <div className="text-center text-red-600 font-semibold p-2 bg-red-100 rounded-lg">
+                        ⚠️ 至少需要 4 位玩家才能開始比賽並啟用計分。
+                    </div>
+                ) : !isMatchReady && !hasDuplicatePlayers && (
+                    <div className="text-center text-yellow-600 font-semibold p-2 bg-yellow-100 rounded-lg">
+                        請選滿 4 位不重複的玩家以開始計分。
+                    </div>
+                )}
+                
+                {!isAuthSuccess && (
+                     <div className="text-center text-red-600 font-semibold p-2 bg-red-100 rounded-lg">
+                        ⛔ 登入失敗，無法進行計分和記錄。
+                    </div>
+                )}
+
+                {/* 比分顯示與控制 */}
+                <div className="flex justify-around items-center space-x-4">
+                    {/* A 隊計分區 */}
+                    <div className={`flex flex-col items-center p-6 rounded-xl w-1/2 shadow-inner transition duration-300 ${winner === 'A' ? 'bg-green-200 scale-105' : 'bg-blue-100'}`}>
+                        <h4 className="text-2xl font-bold mb-4 text-blue-800">A 隊 ({teamAPlayers[0]?.name || '?'} & {teamAPlayers[1]?.name || '?'})</h4>
+                        <div className="text-8xl font-black text-blue-900 mb-6">{scoreA}</div>
+                        <div className="flex space-x-3">
+                            <button
+                                onClick={() => handleScoreChange('A', 1)}
+                                className="px-6 py-3 bg-blue-600 text-white text-lg font-semibold rounded-full shadow-md hover:bg-blue-700 transition disabled:opacity-30"
+                                disabled={!isMatchReady || winner !== null || !isAuthSuccess}
+                            >
+                                +1 分
+                            </button>
+                            <button
+                                onClick={() => handleScoreChange('A', -1)}
+                                className="px-4 py-3 bg-blue-400 text-white text-lg font-semibold rounded-full shadow-md hover:bg-blue-500 transition disabled:opacity-30"
+                                disabled={!isMatchReady || winner !== null || scoreA === 0 || !isAuthSuccess}
+                            >
+                                -1
+                            </button>
+                        </div>
+                    </div>
+
+                    {/* B 隊計分區 */}
+                    <div className={`flex flex-col items-center p-6 rounded-xl w-1/2 shadow-inner transition duration-300 ${winner === 'B' ? 'bg-green-200 scale-105' : 'bg-red-100'}`}>
+                        <h4 className="text-2xl font-bold mb-4 text-red-800">B 隊 ({teamBPlayers[0]?.name || '?'} & {teamBPlayers[1]?.name || '?'})</h4>
+                        <div className="text-8xl font-black text-red-900 mb-6">{scoreB}</div>
+                        <div className="flex space-x-3">
+                            <button
+                                onClick={() => handleScoreChange('B', 1)}
+                                className="px-6 py-3 bg-red-600 text-white text-lg font-semibold rounded-full shadow-md hover:bg-red-700 transition disabled:opacity-30"
+                                disabled={!isMatchReady || winner !== null || !isAuthSuccess}
+                            >
+                                +1 分
+                            </button>
+                            <button
+                                onClick={() => handleScoreChange('B', -1)}
+                                className="px-4 py-3 bg-red-400 text-white text-lg font-semibold rounded-full shadow-md hover:bg-red-500 transition disabled:opacity-30"
+                                disabled={!isMatchReady || winner !== null || scoreB === 0 || !isAuthSuccess}
+                            >
+                                -1
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                {/* 獲勝與操作按鈕 */}
+                {winner && (
+                    <div className="text-center p-4 bg-lime-100 border-4 border-lime-400 rounded-xl shadow-xl space-y-4 animate-pulse">
+                        <p className="text-3xl font-black text-lime-700">🎉 {winner === 'A' ? 'A 隊' : 'B 隊'} 獲勝!</p>
+                        <p className="text-xl font-bold text-lime-800">最終比分: {scoreA} - {scoreB}</p>
+                        <button
+                            onClick={handleReportMatch}
+                            className="w-full py-4 bg-green-600 text-white text-xl font-bold rounded-xl shadow-lg hover:bg-green-700 transition duration-150 disabled:opacity-50"
+                            disabled={loading || !isAuthSuccess}
+                        >
+                            {loading ? '記錄中...' : '確認並記錄比賽結果及更新評分'}
+                        </button>
+                    </div>
+                )}
+
+                <button
+                    onClick={handleResetMatch}
+                    className="w-full py-3 bg-gray-200 text-gray-700 font-semibold rounded-lg shadow-md hover:bg-gray-300 transition duration-150"
+                    disabled={loading}
+                >
+                    重設比分與玩家
+                </button>
+            </div>
+        );
+    };
+
+    // --- UI 元件：評分歷史記錄 Modal (未修改) ---
+    const RatingHistoryModal = () => {
+        if (!selectedPlayerForHistory) return null;
+
+        const playerId = selectedPlayerForHistory.id;
+        const playerName = selectedPlayerForHistory.name;
+
+        // 1. 過濾出該玩家參與的所有比賽
+        const playerMatches = matches.filter(match => 
+            match.teamA.player1Id === playerId || 
+            match.teamA.player2Id === playerId || 
+            match.teamB.player1Id === playerId || 
+            match.teamB.player2Id === playerId
+        );
+
+        // 2. 準備顯示用的記錄
+        const historyRecords = playerMatches.map(match => {
+            let prevRating, newRating, team, isWinner;
+            let partnerName, opponent1Name, opponent2Name;
+
+            // 確定玩家在哪一隊，並取出相應的評分數據、搭檔和對手
+            if (match.teamA.player1Id === playerId) {
+                // 玩家在 A1
+                prevRating = match.teamA.player1PrevRating;
+                newRating = match.teamA.player1NewRating;
+                team = 'A';
+                isWinner = match.winnerTeam === 'A';
+                partnerName = match.teamA.player2Name;
+                opponent1Name = match.teamB.player1Name;
+                opponent2Name = match.teamB.player2Name;
+            } else if (match.teamA.player2Id === playerId) {
+                // 玩家在 A2
+                prevRating = match.teamA.player2PrevRating;
+                newRating = match.teamA.player2NewRating;
+                team = 'A';
+                isWinner = match.winnerTeam === 'A';
+                partnerName = match.teamA.player1Name;
+                opponent1Name = match.teamB.player1Name;
+                opponent2Name = match.teamB.player2Name;
+            } else if (match.teamB.player1Id === playerId) {
+                // 玩家在 B1
+                prevRating = match.teamB.player1PrevRating;
+                newRating = match.teamB.player1NewRating;
+                team = 'B';
+                isWinner = match.winnerTeam === 'B';
+                partnerName = match.teamB.player2Name;
+                opponent1Name = match.teamA.player1Name;
+                opponent2Name = match.teamA.player2Name;
+            } else if (match.teamB.player2Id === playerId) {
+                // 玩家在 B2
+                prevRating = match.teamB.player2PrevRating;
+                newRating = match.teamB.player2NewRating;
+                team = 'B';
+                isWinner = match.winnerTeam === 'B';
+                partnerName = match.teamB.player1Name;
+                opponent1Name = match.teamA.player1Name;
+                opponent2Name = match.teamA.player2Name;
+            }
+
+            const ratingChange = newRating - prevRating;
+            const matchDate = match.timestamp?.toDate ? match.timestamp.toDate().toLocaleDateString('zh-TW', { year: 'numeric', month: '2-digit', day: '2-digit' }) : '未知日期';
+            
+            return {
+                id: match.id,
+                date: matchDate,
+                score: `${match.scoreA} - ${match.scoreB}`,
+                isWinner: isWinner,
+                team: team,
+                prevRating: prevRating,
+                newRating: newRating,
+                change: ratingChange,
+                partnerName,
+                opponentNames: `${opponent1Name} & ${opponent2Name}`,
+            };
+        });
+
+        // 格式化評分變化量
+        const formatChange = (change) => {
+            const rounded = change.toFixed(2);
+            if (change > 0) {
+                return <span className="font-extrabold text-green-600">↑ {rounded}</span>;
+            } else if (change < 0) {
+                return <span className="font-extrabold text-red-600">↓ {Math.abs(rounded).toFixed(2)}</span>;
+            } else {
+                return <span className="font-extrabold text-gray-500">± 0.00</span>;
+            }
+        };
+
+        return (
+            <div className="fixed inset-0 bg-gray-900 bg-opacity-80 flex items-center justify-center z-50 p-4">
+                <div className="bg-white rounded-xl shadow-2xl w-full max-w-3xl max-h-[90vh] overflow-hidden transform transition-all">
+                    {/* Modal Header */}
+                    <div className="p-5 border-b flex justify-between items-center bg-sky-600 text-white">
+                        <h3 className="text-xl md:text-2xl font-bold">
+                            「{playerName}」積分變化歷史 (共 {historyRecords.length} 場)
+                        </h3>
+                        <button onClick={closeHistoryModal} className="text-white hover:text-gray-200 transition">
+                            <svg xmlns="http://www.w3.org/2000/svg" className="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+                            </svg>
+                        </button>
+                    </div>
+
+                    {/* Modal Body (History List) */}
+                    <div className="p-5 overflow-y-auto max-h-[75vh]">
+                        {historyRecords.length === 0 ? (
+                            <p className="text-center text-gray-500 py-8">該玩家目前沒有任何已記錄的比賽歷史。</p>
+                        ) : (
+                            <div className="space-y-4">
+                                {historyRecords.map(record => (
+                                    <div 
+                                        key={record.id} 
+                                        className={`p-4 rounded-xl shadow-lg border-l-4 ${record.isWinner ? 'bg-green-50 border-green-500' : 'bg-red-50 border-red-500'}`}
+                                    >
+                                        <div className="flex justify-between items-center mb-2 pb-2 border-b border-gray-200">
+                                            <span className="text-sm font-semibold text-gray-600">
+                                                📅 {record.date}
+                                            </span>
+                                            <span className={`text-lg font-black ${record.isWinner ? 'text-green-700' : 'text-red-700'}`}>
+                                                {record.isWinner ? '🏆 獲勝' : '❌ 敗北'} ({record.score})
+                                            </span>
+                                        </div>
+
+                                        {/* 新增的搭檔與對手資訊 */}
+                                        <div className="mb-3 space-y-1">
+                                            <div className="flex justify-between text-sm">
+                                                <span className="font-semibold text-gray-700">👨‍👦 搭檔:</span>
+                                                <span className="text-blue-600 font-medium">{record.partnerName}</span>
+                                            </div>
+                                            <div className="flex justify-between text-sm">
+                                                <span className="font-semibold text-gray-700">⚔️ 對手:</span>
+                                                <span className="text-gray-600 font-medium">{record.opponentNames}</span>
+                                            </div>
+                                        </div>
+
+                                        {/* 評分變化資訊 */}
+                                        <div className="grid grid-cols-3 gap-2 mt-2 pt-2 border-t border-gray-200">
+                                            <div className="text-center">
+                                                <p className="text-xs text-gray-500">賽前評分</p>
+                                                <p className="text-lg font-bold text-gray-800">{record.prevRating.toFixed(2)}</p>
+                                            </div>
+                                            <div className="text-center">
+                                                <p className="text-xs text-gray-500">評分變化</p>
+                                                <p className="text-lg">
+                                                    {formatChange(record.change)}
+                                                </p>
+                                            </div>
+                                            <div className="text-center">
+                                                <p className="text-xs text-gray-500">賽後評分</p>
+                                                <p className="text-lg font-bold text-orange-600">{record.newRating.toFixed(2)}</p>
+                                            </div>
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+                    </div>
+                </div>
+            </div>
+        );
+    };
+
+
+    // --- 主應用程式結構 (未修改) ---
+    if (!isAuthReady) {
+        return (
+            <div className="flex items-center justify-center min-h-screen bg-gray-50">
+                <div className="text-2xl font-semibold text-gray-600">
+                    載入中... (正在初始化 Firebase 認證)
+                </div>
+            </div>
+        );
+    }
+    
+    // 如果認證失敗，顯示錯誤畫面
+    if (!isAuthSuccess) {
+         return (
+            <div className="flex items-center justify-center min-h-screen bg-red-50">
+                <div className="p-8 bg-white rounded-xl shadow-xl text-center max-w-lg mx-auto">
+                    <h2 className="text-3xl font-bold text-red-600 mb-4">⛔ 認證失敗 / 無法連線</h2>
+                    <p className="text-gray-700 mb-6">
+                        應用程式無法自動完成匿名登入或自訂 Token 登入。這可能導致您無法讀取或寫入資料。
+                    </p>
+                    <p className="text-sm text-gray-500">
+                        請確認您的網路連線，並檢查 Firestore 安全規則是否允許已認證的使用者 (包括匿名用戶) 存取公開資料路徑。
+                    </p>
+                    {error && <p className="mt-4 text-red-500 font-semibold">{error}</p>}
+                </div>
+            </div>
+        );
+    }
+
+    return (
+        <div className="min-h-screen bg-gray-100 font-['Inter'] p-4 md:p-8">
+            <div className="max-w-4xl mx-auto">
+                {/* 訊息和錯誤顯示 */}
+                {message && (
+                    <div className="fixed top-4 left-1/2 transform -translate-x-1/2 z-50 px-6 py-3 bg-green-500 text-white rounded-full shadow-lg transition duration-300">
+                        {message}
+                    </div>
+                )}
+                {error && (
+                    <div className="fixed top-4 left-1/2 transform -translate-x-1/2 z-50 px-6 py-3 bg-red-500 text-white rounded-full shadow-lg transition duration-300">
+                        錯誤: {error}
+                    </div>
+                )}
+
+                {/* 標題與用戶 ID 顯示 */}
+                <header className="text-center mb-8">
+                    <h1 className="text-4xl font-black text-gray-900">DUPR 匹克球雙打計分系統 (評級模式)</h1>
+                    <p className="text-sm text-gray-600 mt-1">
+                        玩家資料專屬 ID (用於協作): <span className="font-mono text-xs p-1 bg-gray-200 rounded">{userId}</span>
+                    </p>
+                </header>
+
+                {/* Tab 導航 */}
+                <div className="flex mb-8 border-b border-gray-300">
+                    <TabButton
+                        label="🎾 計分"
+                        isActive={activeTab === 'score'}
+                        onClick={() => setActiveTab('score')}
+                    />
+                    <TabButton
+                        label="📊 歷史紀錄"
+                        isActive={activeTab === 'history'}
+                        onClick={() => setActiveTab('history')}
+                    />
+                    <TabButton
+                        label="👥 玩家管理"
+                        isActive={activeTab === 'players'}
+                        onClick={() => setActiveTab('players')}
+                    />
+                </div>
+
+                {/* 內容區 */}
+                <div className="transition-opacity duration-300">
+                    {activeTab === 'score' && <ScoringInterface />}
+                    {activeTab === 'players' && <PlayerManagement />}
+                    {activeTab === 'history' && <MatchHistory />}
+                </div>
+
+            </div>
+            
+            {/* 積分歷史記錄 Modal */}
+            {isHistoryModalOpen && <RatingHistoryModal />}
+        </div>
+    );
+};
+
+// --- 輔助 UI 元件 (未修改) ---
+
+const TabButton = ({ label, isActive, onClick }) => (
+    <button
+        onClick={onClick}
+        className={`px-6 py-3 text-lg font-semibold rounded-t-lg transition-colors duration-200 ${
+            isActive
+                ? 'bg-white text-sky-700 border-b-4 border-sky-700'
+                : 'text-gray-600 hover:text-sky-600 hover:bg-gray-100'
+        }`}
+    >
+        {label}
+    </button>
+);
+
+export default App;
